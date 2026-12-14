@@ -22,7 +22,8 @@ pub fn now() -> i64 {
 }
 
 /// Runs for the life of the process: connects, reads until the game closes, then waits and tries again.
-/// `on_playing` tells when a match starts or stops being followed, so that an update can wait for its end.
+/// `on_connection` tells whether the game answers, after each try and when it closes; `on_playing` tells when a
+/// match starts or stops being followed, so that an update can wait for its end.
 pub fn listen(mut on_connection: impl FnMut(bool), mut on_match: impl FnMut(Value), mut on_playing: impl FnMut(bool)) {
     let mut retry = FIRST_RETRY;
     loop {
@@ -30,8 +31,8 @@ pub fn listen(mut on_connection: impl FnMut(bool), mut on_match: impl FnMut(Valu
             retry = FIRST_RETRY;
             on_connection(true);
             read(&mut socket, &mut on_match, &mut on_playing);
-            on_connection(false);
         }
+        on_connection(false);
         sleep(retry);
         retry = (retry * 2).min(LAST_RETRY);
     }

@@ -3,7 +3,8 @@
 use crate::api::{Api, Pairing};
 use crate::bridge::{Event, Next, Queue};
 use crate::game;
-use crate::status::{Status, Update};
+use crate::rocket_league;
+use crate::status::{Setup, Status, Update};
 use crate::store::Settings;
 use crate::update::{Release, Updater};
 use serde_json::Value;
@@ -110,8 +111,10 @@ impl Service {
         thread::spawn(move || {
             game::listen(
                 |connected| {
-                    service.update(|status| status.game_connected = connected);
-                    if !connected {
+                    if connected {
+                        service.game_arrived();
+                    } else {
+                        service.update(Status::game_absent);
                         service.match_over();
                     }
                 },
@@ -149,6 +152,17 @@ impl Service {
                 Some(None) => service.forget_token(),
                 None => {}
             });
+        }
+    }
+
+    /// The game answers: an update of the game may have put its Stats API back to its defaults since the last check.
+    /// Set again, the game needs a restart: the window and a notification say so, since the player is in the game.
+    fn game_arrived(&self) {
+        let setup = rocket_league::set_up();
+        let restart = setup == Setup::Changed;
+        self.update(|status| status.game_arrived(setup));
+        if restart {
+            self.toast("Rocket League vient d’être réglé : relance le jeu pour que tes matchs partent.".into());
         }
     }
 

@@ -19,7 +19,7 @@ Pour le désinstaller : Paramètres → Applications → Big Rocket Camp Collect
 ## Premier lancement
 
 1. **Associe le collecteur** : dans Big Rocket Camp, ouvre ton profil et clique « Associer le collecteur ». Recopie le code à 8 caractères dans la fenêtre du collecteur, puis **Associer**.
-2. **Rocket League** est réglé tout seul au lancement (Epic Games ou Steam). Si le collecteur te dit qu'il l'a réglé, relance le jeu. S'il n'y arrive pas, le bouton **Aide** explique le réglage à la main.
+2. **Rocket League** est réglé tout seul (Epic Games ou Steam), au lancement du collecteur et à chaque lancement du jeu : une mise à jour du jeu remet son réglage à zéro. Si le collecteur te dit qu'il l'a réglé, relance le jeu. S'il n'y arrive pas, le bouton **Aide** explique le réglage à la main.
 3. **C'est fini.** Ferme la fenêtre avec la croix : le collecteur reste dans la zone de notification, près de l'horloge, et démarre ensuite avec Windows.
 
 La pastille et l'icône changent de couleur :
