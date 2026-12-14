@@ -153,6 +153,59 @@ fn is_header(line: &str, name: Option<&str>) -> bool {
 }
 
 fn epic_installs() -> Vec<PathBuf> {
+    let mut installs = legacy_epic_installs();
+    for folder in epic_data_folders() {
+        if let Ok(journal) = fs::read_to_string(folder.join("installations.jsonl")) {
+            installs.extend(epic_journal_installs(&journal));
+        }
+    }
+    installs
+}
+
+/// The second Epic launcher (eglv2) keeps its data per user, in the folder the registry names.
+fn epic_data_folders() -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = epic_data_folder().into_iter().collect();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let default = PathBuf::from(local).join("com.epicgames.eglv2");
+        if !folders.contains(&default) {
+            folders.push(default);
+        }
+    }
+    folders
+}
+
+#[cfg(windows)]
+fn epic_data_folder() -> Option<PathBuf> {
+    crate::win::epic_data_folder()
+}
+
+#[cfg(not(windows))]
+fn epic_data_folder() -> Option<PathBuf> {
+    None
+}
+
+/// The launcher appends a full entry each time an installation changes: the last one of each installation counts.
+fn epic_journal_installs(journal: &str) -> Vec<PathBuf> {
+    let mut latest: Vec<(String, serde_json::Value)> = Vec::new();
+    for line in journal.lines() {
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let Some(id) = entry.get("installationId").and_then(serde_json::Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        latest.retain(|(other, _)| *other != id);
+        latest.push((id, entry));
+    }
+    latest
+        .iter()
+        .filter(|(_, entry)| entry.get("artifactId").and_then(serde_json::Value::as_str) == Some(EPIC_APP_NAME))
+        .filter_map(|(_, entry)| entry.get("dir").and_then(serde_json::Value::as_str))
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// The first Epic launcher wrote one manifest per game in ProgramData.
+fn legacy_epic_installs() -> Vec<PathBuf> {
     let Some(program_data) = std::env::var_os("ProgramData") else {
         return Vec::new();
     };
@@ -265,6 +318,33 @@ mod tests {
         let other = r#"{"AppName":"Fortnite","DisplayName":"Fortnite","InstallLocation":"D:\\Epic\\Fortnite"}"#;
         assert_eq!(epic_install(rocket_league), Some(PathBuf::from(r"D:\Epic\rocketleague")));
         assert_eq!(epic_install(other), None);
+    }
+
+    #[test]
+    fn reads_the_latest_rocket_league_entry_of_the_epic_journal() {
+        let journal = concat!(
+            r#"{"version":1,"writtenAt":"2026-12-13T18:31:20Z","entries":2}"#,
+            "\n",
+            r#"{"installationId":"A1","complete":true,"dir":"C:\\Old\\rocketleague","artifactId":"Sugar","version":"60"}"#,
+            "\n",
+            r#"{"installationId":"F2","complete":true,"dir":"D:\\Epic\\Fortnite","artifactId":"Fortnite"}"#,
+            "\n",
+            "not json\n",
+            r#"{"installationId":"A1","complete":false,"dir":"D:\\Epic\\rocketleague","artifactId":"Sugar","version":"61"}"#,
+            "\n",
+        );
+        assert_eq!(epic_journal_installs(journal), [PathBuf::from(r"D:\Epic\rocketleague")]);
+    }
+
+    #[test]
+    fn forgets_an_epic_installation_whose_last_entry_has_no_folder() {
+        let journal = concat!(
+            r#"{"installationId":"A1","dir":"D:\\Epic\\rocketleague","artifactId":"Sugar"}"#,
+            "\n",
+            r#"{"installationId":"A1","removed":true}"#,
+            "\n",
+        );
+        assert!(epic_journal_installs(journal).is_empty());
     }
 
     #[test]

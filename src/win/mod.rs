@@ -66,6 +66,10 @@ pub fn steam_folder() -> Option<PathBuf> {
     Some(PathBuf::from(path.replace('/', r"\")))
 }
 
+pub fn epic_data_folder() -> Option<PathBuf> {
+    registry_string(HKEY_CURRENT_USER, r"Software\Epic Games\EpicGamesLauncher", "AppDataPath").map(PathBuf::from)
+}
+
 pub fn starts_with_windows() -> bool {
     registry_string(HKEY_CURRENT_USER, RUN_KEY, APP_ID).is_some()
 }
