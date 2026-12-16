@@ -16,6 +16,8 @@ const CONFIG_FILES: [&str; 2] = ["TAStatsAPI.ini", "DefaultStatsAPI.ini"];
 
 const STEAM_APP_ID: &str = "252950";
 const EPIC_APP_NAME: &str = "Sugar";
+/// The game itself; the launchers start it through `Launcher.exe` or directly.
+const EXECUTABLE: &str = "RocketLeague.exe";
 
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
@@ -52,6 +54,17 @@ pub fn installs() -> Vec<PathBuf> {
         }
     }
     found
+}
+
+/// The game runs on this PC, whether its Stats API answers or not.
+#[cfg(windows)]
+pub fn is_running() -> bool {
+    crate::win::process_running(EXECUTABLE)
+}
+
+#[cfg(not(windows))]
+pub fn is_running() -> bool {
+    false
 }
 
 /// Sets up every Rocket League found; one ready installation is enough.
