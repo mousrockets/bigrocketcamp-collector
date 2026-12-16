@@ -69,10 +69,11 @@ const HEIGHT: i32 = 200;
 const HELP: &str = "Big Rocket Camp Collector envoie tes matchs Rocket League au club, tout seul.\n\n\
 1. Associer ce PC : dans Big Rocket Camp, ouvre ton profil, clique « Associer le collecteur », \
 puis recopie ici le code à 8 caractères.\n\n\
-2. Régler Rocket League : le collecteur le fait au lancement. S’il n’y arrive pas, ferme le jeu, ouvre son dossier \
+2. Régler Rocket League : le collecteur le fait à son lancement et à chaque lancement du jeu, car une mise à jour \
+du jeu efface ce réglage. S’il n’y arrive pas, ferme le jeu, ouvre son dossier \
 d’installation puis TAGame\\Config\\TAStatsAPI.ini (ou DefaultStatsAPI.ini s’il n’existe pas). Dans la section \
 [TAGame.MatchStatsExporter_TA], mets PacketSendRate=10, Port=0 et WebPort=49124, enregistre et relance le jeu.\n\n\
-3. Jouer : pastille verte, les matchs partent à la fin. Grise : le jeu n’est pas lancé. Rouge : lis le message.\n\n\
+3. Jouer : pastille verte, les matchs partent à la fin. Grise : le jeu n’est pas lancé ou ne répond pas encore. Rouge : lis le message.\n\n\
 Mises à jour : un bouton « Mettre à jour » apparaît quand une nouvelle version existe. Pendant un match, elle attend \
 la fin du match.\n\n\
 La croix range le collecteur près de l’horloge. Clic droit sur son icône pour le quitter ou le lancer avec Windows.";

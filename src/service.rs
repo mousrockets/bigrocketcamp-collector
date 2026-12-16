@@ -4,7 +4,7 @@ use crate::api::{Api, Pairing};
 use crate::bridge::{Event, Next, Queue};
 use crate::game;
 use crate::rocket_league;
-use crate::status::{Setup, Status, Update};
+use crate::status::{Status, Update};
 use crate::store::Settings;
 use crate::update::{Release, Updater};
 use serde_json::Value;
@@ -114,7 +114,7 @@ impl Service {
                     if connected {
                         service.game_arrived();
                     } else {
-                        service.update(Status::game_absent);
+                        service.game_silent();
                         service.match_over();
                     }
                 },
@@ -155,13 +155,26 @@ impl Service {
         }
     }
 
-    /// The game answers: an update of the game may have put its Stats API back to its defaults since the last check.
-    /// Set again, the game needs a restart: the window and a notification say so, since the player is in the game.
+    /// The game answers, so its Stats API works. A game update downloaded since may have put the file back to its
+    /// defaults: set again now, it is ready for the next launch.
     fn game_arrived(&self) {
+        let _ = rocket_league::set_up();
+        self.update(Status::game_arrived);
+    }
+
+    /// The game does not answer. Closed, nothing to do. Running, its Stats API is off: the launcher installs a game
+    /// update right before the launch, and the update puts the settings back to their defaults.
+    fn game_silent(&self) {
+        if !rocket_league::is_running() {
+            self.update(Status::game_absent);
+            return;
+        }
+        // Set again while the game runs, the game needs a restart: the window and a notification say so once,
+        // since the player is in the game.
         let setup = rocket_league::set_up();
-        let restart = setup == Setup::Changed;
-        self.update(|status| status.game_arrived(setup));
-        if restart {
+        let before = self.status().restart_needed();
+        self.update(|status| status.game_silent(setup));
+        if !before && self.status().restart_needed() {
             self.toast("Rocket League vient d’être réglé : relance le jeu pour que tes matchs partent.".into());
         }
     }

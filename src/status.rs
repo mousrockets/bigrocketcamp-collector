@@ -2,7 +2,7 @@
 
 use crate::update::current_version;
 
-/// The result of setting up Rocket League's Stats API, at launch and each time the game answers.
+/// The result of setting up Rocket League's Stats API, at launch, each time the game answers, and while it runs silent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Setup {
     Ready,
@@ -15,6 +15,8 @@ pub enum Setup {
 pub struct Status {
     pub setup: Setup,
     pub game_connected: bool,
+    /// The game's process runs, whether its Stats API answers or not.
+    pub game_running: bool,
     pub player: Option<String>,
     pub needs_pairing: bool,
     pub pairing: bool,
@@ -84,6 +86,7 @@ impl Status {
         Self {
             setup,
             game_connected: false,
+            game_running: false,
             player,
             needs_pairing: !paired,
             pairing: false,
@@ -102,10 +105,20 @@ impl Status {
         !self.needs_pairing && self.setup == Setup::Ready
     }
 
-    /// The game answers, with its settings as `setup` finds them now. A game update puts the Stats API back to its
-    /// defaults: then the game runs without it until restarted. A change made earlier still waits for that restart.
-    pub fn game_arrived(&mut self, setup: Setup) {
+    /// The game answers: its Stats API works, since with `PacketSendRate=0` the game opens no port at all. Setting
+    /// the file again (a game update downloaded meanwhile, another installation) only matters at its next launch.
+    pub fn game_arrived(&mut self) {
         self.game_connected = true;
+        self.game_running = true;
+        self.setup = Setup::Ready;
+    }
+
+    /// The game runs but does not answer, with its settings as `setup` finds them now. The launcher installs a game
+    /// update right before the launch, putting the Stats API back to its defaults: the game then never answers.
+    /// A change made while it runs still waits for its restart, even once the file reads as set.
+    pub fn game_silent(&mut self, setup: Setup) {
+        self.game_connected = false;
+        self.game_running = true;
         if !(self.setup == Setup::Changed && setup == Setup::Ready) {
             self.setup = setup;
         }
@@ -114,9 +127,15 @@ impl Status {
     /// The game is not running: at its next launch, it reads the settings as they are now.
     pub fn game_absent(&mut self) {
         self.game_connected = false;
+        self.game_running = false;
         if self.setup == Setup::Changed {
             self.setup = Setup::Ready;
         }
+    }
+
+    /// The running game holds the settings written while it ran: only a restart makes it read them.
+    pub fn restart_needed(&self) -> bool {
+        self.game_running && self.setup == Setup::Changed
     }
 }
 
@@ -148,8 +167,12 @@ pub fn view(status: &Status) -> View {
         (Light::Problem, "Association requise", detail)
     } else if let Some(problem) = &status.sending_problem {
         (Light::Problem, "Envoi en attente", format!("{problem} {}.", matches(status.queued)))
-    } else if status.game_connected && status.setup == Setup::Changed {
-        (Light::Waiting, "Relance Rocket League", "Le jeu vient d’être réglé : tes matchs partiront après.".to_owned())
+    } else if status.restart_needed() {
+        (
+            Light::Problem,
+            "Relance Rocket League",
+            "Le jeu vient d’être réglé : relance-le pour que tes matchs partent.".to_owned(),
+        )
     } else if status.game_connected {
         let detail = if status.last_received {
             "Dernier match bien reçu par le club."
@@ -161,6 +184,9 @@ pub fn view(status: &Status) -> View {
         (Light::Problem, "Rocket League à régler", format!("{problem} Voir l’aide."))
     } else if status.setup == Setup::Changed {
         (Light::Waiting, "Rocket League réglé", "Relance le jeu s’il est ouvert.".to_owned())
+    } else if status.game_running {
+        // Still loading, or started before the collector set it (the collector was closed then): no way to tell.
+        (Light::Waiting, "Rocket League ne répond pas", "Ouvert depuis un moment ? Relance-le.".to_owned())
     } else {
         (Light::Waiting, "En attente de Rocket League", "Lance le jeu : la pastille passera au vert.".to_owned())
     };
@@ -195,41 +221,65 @@ mod tests {
         status = paired();
         status.setup = Setup::Problem("Dossier du jeu protégé.".into());
         assert_eq!(view(&status).light, Light::Problem);
-        status.game_connected = true;
-        assert_eq!(view(&status).light, Light::Live);
-    }
-
-    #[test]
-    fn a_game_launched_after_its_update_asks_for_a_restart_until_it_closes() {
-        let mut status = paired();
-        status.game_arrived(Setup::Changed);
-        assert_eq!(view(&status).light, Light::Waiting);
-        assert_eq!(view(&status).title, "Relance Rocket League");
-        // Reconnecting to the same game: the file is already set, the game still is not.
-        status.game_arrived(Setup::Ready);
-        assert_eq!(view(&status).title, "Relance Rocket League");
-        status.game_absent();
-        status.game_arrived(Setup::Ready);
+        // The game answers anyway: set by hand, it works.
+        status.game_arrived();
         assert_eq!(view(&status).light, Light::Live);
     }
 
     #[test]
     fn a_game_already_running_when_the_collector_set_it_asks_for_a_restart() {
         let mut status = Status::new(Setup::Changed, Some("player-one".into()), true);
-        status.game_arrived(Setup::Ready);
+        status.game_silent(Setup::Ready);
         assert_eq!(view(&status).title, "Relance Rocket League");
         // The game was not running when the collector set it: its next launch reads the new settings.
         let mut status = Status::new(Setup::Changed, Some("player-one".into()), true);
         status.game_absent();
-        status.game_arrived(Setup::Ready);
+        status.game_arrived();
         assert_eq!(view(&status).light, Light::Live);
+    }
+
+    #[test]
+    fn a_game_updated_at_its_launch_runs_silent_and_asks_for_a_restart() {
+        let mut status = paired();
+        status.game_absent();
+        // The launcher put the settings back to their defaults right before the launch: the game never answers.
+        status.game_silent(Setup::Changed);
+        assert_eq!(view(&status).light, Light::Problem);
+        assert_eq!(view(&status).title, "Relance Rocket League");
+        // The next tries find the file set, but the same game still runs without the Stats API.
+        status.game_silent(Setup::Ready);
+        assert_eq!(view(&status).title, "Relance Rocket League");
+        status.game_absent();
+        status.game_arrived();
+        assert_eq!(view(&status).light, Light::Live);
+    }
+
+    #[test]
+    fn a_game_restarted_between_two_checks_clears_the_restart() {
+        let mut status = paired();
+        status.game_silent(Setup::Changed);
+        assert!(status.restart_needed());
+        // Closed and relaunched within one retry: no check saw it gone, but it answers, so it read the settings.
+        status.game_arrived();
+        assert_eq!(view(&status).light, Light::Live);
+    }
+
+    #[test]
+    fn a_game_running_silent_without_a_change_says_so_without_asking_for_a_restart() {
+        let mut status = paired();
+        status.game_absent();
+        // Still loading, or started before a collector that was closed then set it.
+        status.game_silent(Setup::Ready);
+        assert!(!status.restart_needed());
+        assert_eq!(view(&status).light, Light::Waiting);
+        assert_eq!(view(&status).title, "Rocket League ne répond pas");
     }
 
     #[test]
     fn a_game_found_at_its_launch_clears_a_problem_from_the_collector_launch() {
         let mut status = paired();
         status.setup = Setup::Problem("Rocket League introuvable dans Epic Games ou Steam.".into());
-        status.game_arrived(Setup::Ready);
+        status.game_arrived();
         assert_eq!(status.setup, Setup::Ready);
     }
 

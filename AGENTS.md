@@ -64,7 +64,7 @@ Les joueurs jouent à haut niveau : le collecteur ne doit jamais se faire sentir
 
 - Rien ne tourne en boucle : chaque thread attend un message (socket, canal, file de messages Windows) ou dort.
 - Priorité basse et mode efficacité au démarrage (`stay_out_of_the_way`).
-- Écriture sur le disque seulement quand un match entre dans la file ou en sort.
+- Écriture sur le disque seulement quand un match entre dans la file ou en sort, et quand le réglage du jeu manque (au lancement du collecteur, ou quand le jeu tourne sans répondre).
 - Un seul envoi réseau par fin de match, plus les nouveaux essais en cas d'échec.
 - Toute nouvelle dépendance se justifie dans la PR, avec la taille du binaire avant et après (affichée par la CI).
 
