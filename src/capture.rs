@@ -144,6 +144,23 @@ struct CurrentMatch {
     in_round: bool,
     /// The updates of play in which each team, blue then orange, touched the ball last: its possession.
     ball: [u64; 2],
+    /// The teams' scores, blue then orange, when the round started: the goal of the round raises one of them.
+    round_scores: Option<[i64; 2]>,
+    /// The teams' scores of the latest update that had them.
+    scores: Option<[i64; 2]>,
+    /// The round's goal, until an update tells which team's score it raised.
+    pending_goal: Option<PendingGoal>,
+}
+
+/// A `GoalScored` waiting for the team it scored for. Its own `ImpactLocation` cannot tell: online, the game often
+/// sends the previous goal's.
+struct PendingGoal {
+    scorer_id: String,
+    scorer_team: i64,
+    assister_id: Option<String>,
+    speed: Value,
+    time: Value,
+    distance: Option<Value>,
 }
 
 /// Who touched the ball in a `BallHit`, and where the ball was.
@@ -352,6 +369,9 @@ impl MatchCapture {
                 last_hit: None,
                 in_round: false,
                 ball: [0, 0],
+                round_scores: None,
+                scores: None,
+                pending_goal: None,
             });
             return previous;
         }
@@ -365,8 +385,12 @@ impl MatchCapture {
                 return None;
             }
             "GoalScored" => {
+                if is_goal_echo(data) {
+                    return None;
+                }
                 if current.end.is_none() && !current.after_goal {
-                    count_goal(current, data);
+                    current.pending_goal = pending_goal(current, data);
+                    settle_goal(current, false);
                 }
                 current.after_goal = true;
                 current.in_round = false;
@@ -381,6 +405,8 @@ impl MatchCapture {
                 return None;
             }
             "CountdownBegin" | "RoundStarted" => {
+                settle_goal(current, true);
+                current.round_scores = current.scores;
                 current.after_goal = false;
                 current.in_goal_replay = false;
                 current.touched_since_frame = true;
@@ -430,6 +456,14 @@ impl MatchCapture {
             return None;
         }
         remember_shortcuts(current, players);
+        if let Some(scores) = team_scores(&data["Game"]) {
+            current.scores = Some(scores);
+            current.round_scores.get_or_insert(scores);
+            settle_goal(current, false);
+        }
+        if current.end.is_some() {
+            settle_goal(current, true);
+        }
         if current.in_round && current.end.is_none() && data["Game"]["bReplay"] == false {
             track(current, players, &data["Game"]);
         }
@@ -654,15 +688,10 @@ const GOAL_LINE_Y: f64 = 5120.0;
 
 /// The goal a team attacks: blue (0) the orange one, at positive Y; orange (1) the blue one, at negative Y.
 fn hits_opponent_goal(team: &Value, y: &Value) -> bool {
-    goal_side(team, y) == Some(true)
-}
-
-/// `Some(true)` for the goal `team` attacks, `Some(false)` for its own, `None` when either is unreadable.
-fn goal_side(team: &Value, y: &Value) -> Option<bool> {
     match (team.as_i64(), y.as_f64()) {
-        (Some(0), Some(y)) => Some(y > 0.0),
-        (Some(1), Some(y)) => Some(y < 0.0),
-        _ => None,
+        (Some(0), Some(y)) => y > 0.0,
+        (Some(1), Some(y)) => y < 0.0,
+        _ => false,
     }
 }
 
@@ -811,38 +840,81 @@ fn distance_to_goal(location: &Value, team: &Value) -> Option<Value> {
     (distance.is_finite() && distance <= MAX_DISTANCE).then(|| Value::from(distance as u64))
 }
 
-/// A `GoalScored` in the opponents' goal gives the identified scorer its `GoalSpeed`, its `GoalTime` (the length of
-/// the round) and, when the last touch before it was his, its distance; and the identified teammate who assisted
-/// him, an assist to him. In his own goal, it is an own goal.
-fn count_goal(current: &mut CurrentMatch, data: &Value) {
+/// The game sends `GoalScored` again with an empty scorer once the goal replay is over: nobody's goal.
+fn is_goal_echo(data: &Value) -> bool {
+    data["Scorer"]["Name"].as_str().is_some_and(str::is_empty)
+}
+
+/// The round's `GoalScored`, by an identified scorer, with what it gives him and his assister.
+fn pending_goal(current: &CurrentMatch, data: &Value) -> Option<PendingGoal> {
     let scorer = &data["Scorer"];
-    let Some(scorer_id) = player_id(current, scorer) else {
+    let scorer_id = player_id(current, scorer)?;
+    let scorer_team = scorer["TeamNum"].as_i64().filter(|team| (0..2).contains(team))?;
+    let distance = current
+        .last_hit
+        .as_ref()
+        .filter(|hit| hit.ids.contains(&scorer_id))
+        .and_then(|hit| distance_to_goal(&hit.location, &scorer["TeamNum"]));
+    let assister_id = data
+        .get("Assister")
+        .filter(|assister| assister["TeamNum"] == scorer["TeamNum"])
+        .and_then(|assister| player_id(current, assister))
+        .filter(|id| *id != scorer_id);
+    Some(PendingGoal {
+        scorer_id,
+        scorer_team,
+        assister_id,
+        speed: data["GoalSpeed"].clone(),
+        time: data["GoalTime"].clone(),
+        distance,
+    })
+}
+
+/// The teams' scores of an update, blue then orange.
+fn team_scores(game: &Value) -> Option<[i64; 2]> {
+    let teams = game["Teams"].as_array()?;
+    let score = |team: i64| teams.iter().find(|entry| entry["TeamNum"] == team)?["Score"].as_i64();
+    Some([score(0)?, score(1)?])
+}
+
+/// The team whose score the round's goal raised by one, the other's unchanged.
+fn scoring_team(before: [i64; 2], after: [i64; 2]) -> Option<i64> {
+    match (after[0] - before[0], after[1] - before[1]) {
+        (1, 0) => Some(0),
+        (0, 1) => Some(1),
+        _ => None,
+    }
+}
+
+/// Counts the round's goal once an update shows the score it changed. With `settle`, the round is over: a goal
+/// whose team no update told counts for the scorer's team: no own goal without proof.
+fn settle_goal(current: &mut CurrentMatch, settle: bool) {
+    let changed = current.round_scores.zip(current.scores).filter(|(before, after)| before != after);
+    if current.pending_goal.is_none() || (changed.is_none() && !settle) {
         return;
-    };
-    match goal_side(&scorer["TeamNum"], &data["ImpactLocation"]["Y"]) {
-        Some(false) => counted_by_id(current, &scorer_id).own_goals += 1,
-        Some(true) => {
-            let distance = current
-                .last_hit
-                .as_ref()
-                .filter(|hit| hit.ids.contains(&scorer_id))
-                .and_then(|hit| distance_to_goal(&hit.location, &scorer["TeamNum"]));
-            let assister = data
-                .get("Assister")
-                .filter(|assister| assister["TeamNum"] == scorer["TeamNum"])
-                .and_then(|assister| player_id(current, assister))
-                .filter(|id| *id != scorer_id);
-            let counted = counted_by_id(current, &scorer_id);
-            keep_best(&mut counted.fastest_goal, &data["GoalSpeed"], MAX_SPEED, higher);
-            keep_best(&mut counted.quickest_goal, &data["GoalTime"], MAX_ROUND, lower);
-            if let Some(distance) = distance {
-                keep_best(&mut counted.longest_goal, &distance, MAX_DISTANCE, higher);
-            }
-            if let Some(assister) = assister {
-                add_one(&mut counted_by_id(current, &assister).assists_to, &scorer_id);
-            }
-        }
-        None => {}
+    }
+    let team = changed.and_then(|(before, after)| scoring_team(before, after));
+    if let Some(goal) = current.pending_goal.take() {
+        count_goal(current, goal, team);
+    }
+}
+
+/// A goal for the scorer's team gives him its `GoalSpeed`, its `GoalTime` (the length of the round) and, when the
+/// last touch before it was his, its distance; and the teammate who assisted him, an assist to him. A goal the
+/// score gave to the other team is his own goal.
+fn count_goal(current: &mut CurrentMatch, goal: PendingGoal, team: Option<i64>) {
+    if team.is_some_and(|team| team != goal.scorer_team) {
+        counted_by_id(current, &goal.scorer_id).own_goals += 1;
+        return;
+    }
+    let counted = counted_by_id(current, &goal.scorer_id);
+    keep_best(&mut counted.fastest_goal, &goal.speed, MAX_SPEED, higher);
+    keep_best(&mut counted.quickest_goal, &goal.time, MAX_ROUND, lower);
+    if let Some(distance) = goal.distance {
+        keep_best(&mut counted.longest_goal, &distance, MAX_DISTANCE, higher);
+    }
+    if let Some(assister) = goal.assister_id {
+        add_one(&mut counted_by_id(current, &assister).assists_to, &goal.scorer_id);
     }
 }
 
@@ -2089,6 +2161,17 @@ mod tests {
         )
     }
 
+    /// An update of the match of `ended_with_events` after a goal: the teams' scores, blue then orange.
+    fn scores(blue: i64, orange: i64) -> Value {
+        let mut state = payload("scores")["state"].clone();
+        for (index, player) in state["Players"].as_array_mut().unwrap().iter_mut().enumerate() {
+            player["Shortcut"] = json!(index % 3);
+        }
+        state["Game"]["Teams"][0]["Score"] = json!(blue);
+        state["Game"]["Teams"][1]["Score"] = json!(orange);
+        packet("UpdateState", state)
+    }
+
     fn goal(speed: f64, scorer: Value, y: f64) -> Value {
         packet(
             "GoalScored",
@@ -2354,6 +2437,7 @@ mod tests {
                 // His last touch, 3,162 units from the middle of the orange goal line (0, 5120).
                 hit(json!(800), json!([target(1, 0)]), 1000.0, 2120.0),
                 timed(goal(87.3, target(1, 0), 5150.0), 42.5, Some(target(2, 0))),
+                scores(2, 2),
                 // The goal replay sends the touches and the goal again.
                 hit(json!(3000), json!([target(1, 0)]), 0.0, 4000.0),
                 timed(goal(150.0, target(1, 0), 5150.0), 1.5, Some(target(2, 0))),
@@ -2364,12 +2448,15 @@ mod tests {
                 hit(json!(1300), json!([target(2, 0)]), 0.0, 4000.0),
                 // The scorer did not touch the ball last: a goal without a distance.
                 timed(goal(60.0, target(1, 0), 5150.0), 12.5, Some(target(2, 0))),
+                scores(3, 2),
                 event("RoundStarted"),
-                // An own goal: blue scores in the blue goal.
+                // An own goal: the game names a blue player, and orange scores.
                 goal(120.0, target(2, 0), -5150.0),
+                scores(3, 3),
                 event("RoundStarted"),
                 // An assister of the other team is nobody's assist.
                 timed(goal(70.0, target(0, 1), -5150.0), 0.0, Some(target(1, 0))),
+                scores(3, 4),
                 event("RoundStarted"),
                 event("MatchEnded"),
                 hit(json!(4000), json!([target(1, 0)]), 0.0, 0.0),
@@ -2393,6 +2480,40 @@ mod tests {
             json!({ "KickoffTouches": 0, "OwnGoals": 1, "AssistsTo": { scorer: 2 }, "HardestHit": 1300 })
         );
         assert_eq!(counted(3), json!({ "KickoffTouches": 2, "OwnGoals": 0, "FastestGoal": 70.0, "HardestHit": 2000 }));
+    }
+
+    #[test]
+    fn tells_an_own_goal_by_the_score_never_by_the_goals_location() {
+        // Online, the live `GoalScored` often carries the previous goal's `ImpactLocation`: about a goal in three
+        // was counted as the scorer's own goal.
+        let previous_goal = -5150.0;
+        let echo = packet(
+            "GoalScored",
+            json!({ "GoalSpeed": 0, "GoalTime": 0, "Scorer": { "Name": "", "Shortcut": 0, "TeamNum": 0 },
+                    "ImpactLocation": { "X": 0, "Y": previous_goal, "Z": 90 } }),
+        );
+        let sent = ended_with_events(
+            "stale",
+            &[
+                event("CountdownBegin"),
+                event("RoundStarted"),
+                goal(80.0, target(0, 1), previous_goal),
+                scores(1, 3),
+                event("CountdownBegin"),
+                echo,
+                event("RoundStarted"),
+                // The update with the new score may come before the goal.
+                scores(2, 3),
+                goal(95.0, target(1, 0), previous_goal),
+                event("CountdownBegin"),
+                event("MatchEnded"),
+            ],
+        );
+        let players = sent["state"]["Players"].as_array().unwrap();
+        let goals = |index: usize| (players[index]["OwnGoals"].clone(), players[index]["FastestGoal"].clone());
+        assert_eq!(goals(0), (json!(0), Value::Null));
+        assert_eq!(goals(1), (json!(0), json!(95.0)));
+        assert_eq!(goals(3), (json!(0), json!(80.0)));
     }
 
     /// A 4v4 seen with sixteen players, half of whom left, every one with as much counted as the capture keeps:
@@ -2426,6 +2547,9 @@ mod tests {
                 scored["Data"]["GoalTime"] = json!(123.456_789_012_34);
                 scored["Data"]["Assister"] = target(teammate, team);
                 send(&mut capture, scored);
+                let score = &mut state["Game"]["Teams"][team as usize]["Score"];
+                *score = json!(score.as_i64().unwrap() + 1);
+                send(&mut capture, packet("UpdateState", state.clone()));
                 for name in 0..MAX_STATFEED_NAMES {
                     let name = format!("{name:0>32}");
                     for _ in 0..100 {
