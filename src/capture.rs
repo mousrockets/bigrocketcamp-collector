@@ -270,29 +270,52 @@ impl CurrentMatch {
     /// What to send when the match is left. After its end and before two identical post-winner updates, the
     /// scoreboard: after a forfeit the losers often quit at once, and the game may stop sending updates. Before its
     /// end, the left payload when the game itself left the match (`by_game`): the player left, which the API counts as
-    /// a defeat. A closed socket or a stopped collector says nothing about the player, so it sends no departure.
-    fn left(self, now: i64, by_game: bool) -> Option<Value> {
+    /// a defeat, unless a goal in overtime had already decided the match. A closed socket or a stopped collector says
+    /// nothing about the player, so it sends no departure.
+    fn left(mut self, now: i64, by_game: bool) -> Option<Value> {
         if self.sent {
             return None;
         }
-        let state = self.last.as_ref()?;
+        let state = self.last.clone()?;
+        if self.end.is_none()
+            && by_game
+            && let Some(winner) = overtime_winner(&self.clock, &state)
+        {
+            self.end = Some(serde_json::json!({ "MatchGuid": self.guid, "WinnerTeamNum": winner }));
+            self.ended_at = Some(now);
+        }
         let payload = match self.end {
-            Some(_) => scoreboard(&self, state)?,
-            None if by_game => left_match(&self, state, now)?,
+            Some(_) => scoreboard(&self, &state)?,
+            None if by_game => left_match(&self, &state, now)?,
             None => return None,
         };
         check_live_match(&payload, now).is_ok().then_some(payload)
     }
 }
 
+/// The team ahead in overtime: any goal there ends the match, so it has won, even when the player leaves before
+/// `MatchEnded`, which the game sends only after the goal's celebration.
+fn overtime_winner(clock: &Map<String, Value>, state: &Value) -> Option<i64> {
+    if clock.get("bOvertime") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let teams = state["Game"]["Teams"].as_array()?;
+    let score = |number: i64| {
+        teams.iter().find(|team| team_number(&team["TeamNum"]) == Some(number)).and_then(|team| integer(&team["Score"]))
+    };
+    let (blue, orange) = (score(0)?, score(1)?);
+    (blue != orange).then_some(if blue > orange { 0 } else { 1 })
+}
+
 /// Follows one live match from its creation and returns its final scoreboard once.
 ///
 /// A live match must be observed from its creation or initialization: never a loaded replay, nor another
-/// match's cached scoreboard. The winner always comes from `MatchEnded`. Players without a real identifier
-/// (bots, players who left) are left out. Two identical post-winner updates send the scoreboard at once;
-/// otherwise the last known one goes when the match is left (`MatchDestroyed`, a new match, the game closing).
-/// A match the game leaves before `MatchEnded` (`MatchDestroyed`, a new match) returns the left payload instead,
-/// built from its last known scoreboard; the game closing then sends nothing.
+/// match's cached scoreboard. The winner comes from `MatchEnded`, or from the score once a goal in overtime
+/// decided the match. Players without a real identifier (bots, players who left) are left out. Two identical
+/// post-winner updates send the scoreboard at once; otherwise the last known one goes when the match is left
+/// (`MatchDestroyed`, a new match, the game closing). A match the game leaves before `MatchEnded` (`MatchDestroyed`,
+/// a new match) returns the left payload instead, built from its last known scoreboard, unless a goal in overtime
+/// decided it; the game closing then sends nothing.
 #[derive(Default)]
 pub struct MatchCapture {
     current: Option<CurrentMatch>,
@@ -1958,6 +1981,56 @@ mod tests {
         start(&mut capture);
         assert_eq!(capture.finish(NOW), None);
         assert!(!capture.in_match());
+    }
+
+    #[test]
+    fn leaving_right_after_a_goal_in_overtime_sends_the_won_match() {
+        let p = payload("golden-goal");
+        let guid = json!({ "MatchGuid": "golden-goal" });
+        let overtime = |blue: i64, orange: i64| {
+            let mut state = playing(&p);
+            state["Game"]["Teams"][0]["Score"] = json!(blue);
+            state["Game"]["Teams"][1]["Score"] = json!(orange);
+            state["Game"]["TimeSeconds"] = json!(12);
+            state["Game"]["bOvertime"] = json!(true);
+            state
+        };
+        let mut capture = MatchCapture::default();
+        capture.handle(&packet("MatchCreated", guid.clone()), NOW - 400_000);
+        capture.handle(&packet("UpdateState", overtime(2, 2)), NOW - 2_000);
+        capture.handle(&packet("UpdateState", overtime(3, 2)), NOW - 1_000);
+        let sent = capture.handle(&packet("MatchDestroyed", guid.clone()), NOW).unwrap();
+        assert_eq!(sent.get("left"), None, "{sent}");
+        assert_eq!(sent["end"], json!({ "MatchGuid": "golden-goal", "WinnerTeamNum": 0 }));
+        assert_eq!(sent["endedAt"], NOW);
+        let game = &sent["state"]["Game"];
+        assert_eq!(
+            (&game["bHasWinner"], &game["Winner"], &game["bOvertime"]),
+            (&json!(true), &json!("Blue"), &json!(true))
+        );
+        assert_eq!(check_live_match(&sent, NOW), Ok(()));
+
+        // Still tied in overtime: nothing is decided, the player left.
+        let mut capture = MatchCapture::default();
+        capture.handle(&packet("MatchCreated", guid.clone()), NOW - 400_000);
+        capture.handle(&packet("UpdateState", overtime(2, 2)), NOW - 1_000);
+        let sent = capture.handle(&packet("MatchDestroyed", guid.clone()), NOW).unwrap();
+        assert_eq!(sent["left"], true);
+
+        // Ahead in regulation time: the opponents can still come back, the player left.
+        let mut capture = MatchCapture::default();
+        let mut ahead = overtime(3, 2);
+        ahead["Game"]["bOvertime"] = json!(false);
+        capture.handle(&packet("MatchCreated", guid.clone()), NOW - 400_000);
+        capture.handle(&packet("UpdateState", ahead), NOW - 1_000);
+        let sent = capture.handle(&packet("MatchDestroyed", guid.clone()), NOW).unwrap();
+        assert_eq!(sent["left"], true);
+
+        // The game closes after the goal: nothing tells the match was left, the scoreboard goes as with an end.
+        let mut capture = MatchCapture::default();
+        capture.handle(&packet("MatchCreated", guid.clone()), NOW - 400_000);
+        capture.handle(&packet("UpdateState", overtime(2, 3)), NOW - 1_000);
+        assert_eq!(capture.finish(NOW), None);
     }
 
     #[test]
